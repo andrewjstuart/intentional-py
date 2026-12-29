@@ -8,7 +8,7 @@ the ChatGPT-generated assets/icon-logo.png) and its pure-stdlib rendering live
 in intentional_py.gui.icon_render, shared with the GUI: this script bakes the
 static file family at the default "blue" accent, while the GUI calls the same
 renderer again at runtime to recolor the window icon to match the user's
-chosen accent (see gui/app.py's _window_icon/_set_accent).
+chosen accent (see gui/theme.py's window_icon and gui/app.py's _set_accent).
 
 Run: uv run python assets/generate_icon.py
 """
@@ -64,7 +64,7 @@ def main() -> None:
     shutil.copy(icon_ico, WEB_DIR / "favicon.ico")
     shutil.copy(icon_png, GUI_PACKAGE_DIR / "icon.png")
     # .ico (not just .png) is needed so the GUI can call iconbitmap() on Windows,
-    # which is what actually sticks in the taskbar (see gui/app.py's _window_icon)
+    # which is what actually sticks in the taskbar (see gui/theme.py's window_icon)
     shutil.copy(icon_ico, GUI_PACKAGE_DIR / "icon.ico")
 
     print(
