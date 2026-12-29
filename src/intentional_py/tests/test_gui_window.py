@@ -1,8 +1,8 @@
-import tkinter as tk
-
 import pytest
 
-ctk = pytest.importorskip("customtkinter")
+# the GUI needs tkinter, which some Linux Python builds don't include
+tk = pytest.importorskip("tkinter")
+pytest.importorskip("customtkinter")
 
 from intentional_py.gui import app as gui_app
 

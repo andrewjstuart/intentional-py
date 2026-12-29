@@ -30,22 +30,27 @@ jobs:
         run: uv run ruff format --check .
 
   test:
-    name: Tests (${{ matrix.os }}, Python ${{ matrix.python }})
+    # The 3.14 jobs keep the plain "Tests (<os>)" names because branch protection
+    # requires those exact check names; other versions get a suffix.
+    name: Tests (${{ matrix.os }})${{ matrix.python != '3.14' && format(', Python {0}', matrix.python) || '' }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         os: [windows-latest, ubuntu-latest]
         python: ["3.11", "3.14"]
+    env:
+      # overrides .python-version for both uv sync and uv run, so the oldest and
+      # newest supported versions are both tested
+      UV_PYTHON: ${{ matrix.python }}
     steps:
       - uses: actions/checkout@v7
 
       - uses: astral-sh/setup-uv@v10.4.2
 
-      # --python overrides .python-version so the oldest and newest supported versions are both tested;
       # --locked fails if uv.lock is out of date
       - name: Install Python and dependencies
-        run: uv sync --locked --python ${{ matrix.python }} --extra dev --extra gui
+        run: uv sync --locked --extra dev --extra gui
 
       - name: Run tests
         run: uv run pytest -q --cov=intentional_py --cov-report=term-missing
