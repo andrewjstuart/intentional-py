@@ -11,7 +11,6 @@ import tkinter as tk
 import warnings
 import webbrowser
 from collections.abc import Callable
-from importlib.resources import as_file, files
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
@@ -19,8 +18,15 @@ import customtkinter as ctk
 
 from intentional_py import __version__, constants, exceptions, user_settings
 from intentional_py import report as report_writer
-from intentional_py.gui import actions, help_text, settings, updates
+from intentional_py.gui import actions, help_text, settings, theme, updates
 from intentional_py.gui.config_editor import ConfigEditor
+from intentional_py.gui.dialogs import ConfirmationDialog, HelpWindow
+from intentional_py.gui.jobs import JobsMixin
+from intentional_py.gui.settings_tab import SettingsTabMixin
+from intentional_py.gui.task_tabs import (
+    PACKAGE_CHOICES,
+    TaskTabsMixin,
+)
 from intentional_py.gui.widgets import (
     LEVEL_COLORS,
     LEVEL_NAMES,
@@ -31,280 +37,13 @@ from intentional_py.gui.widgets import (
     set_columns,
     style_tables,
 )
-from intentional_py.gui.worker import GuiReporter, JobRunner
-from intentional_py.models import (
-    LanguageSettings,
-    NamingRules,
-    NlDefaults,
-    ProjectLayout,
-)
+from intentional_py.gui.worker import JobRunner
 from intentional_py.reporting import Level
 
 POLL_MS = 100
-EXCEL_TYPES = [("Excel files", "*.xlsb *.xlsm *.xlsx"), ("All files", "*.*")]
-CONFIG_TYPES = [("Config files", "*.cfg"), ("All files", "*.*")]
-ZIP_TYPES = [("Agent export", "*.zip"), ("All files", "*.*")]
-# Build DD/NL's optional in-step merge, matching the CLI/web's Merge ("restore")
-# vs Package ("import") split - None leaves the export field's file (if any) unused.
-PACKAGE_CHOICES: dict[str, str | None] = {
-    "None": None,
-    "Merge (restore - complete)": "restore",
-    "Zip (import - partial)": "import",
-}
-
-# Accent presets: the same hex values as the web version's picker (plus a
-# derived darkest shade for CTkOptionMenu's hover color, which the web CSS
-# doesn't need) - keeps the GUI, web, and the app icon's accent system looking
-# like one brand rather than three independently-tuned palettes. Each shade is
-# a (light appearance, dark appearance) pair. "blue" is the default.
-ACCENT_PRESETS: dict[str, dict[str, tuple[str, str]]] = {
-    "blue": {
-        "base": ("#1F6AA5", "#4098D7"),
-        "mid": ("#185480", "#5BABE6"),
-        "dark": ("#134264", "#4785B3"),
-    },
-    "orange": {
-        "base": ("#C2410C", "#FB923C"),
-        "mid": ("#9A3412", "#F97316"),
-        "dark": ("#78290E", "#C25A11"),
-    },
-    "green": {
-        "base": ("#16A34A", "#4ADE80"),
-        "mid": ("#15803D", "#22C55E"),
-        "dark": ("#106430", "#1B9A49"),
-    },
-    "red": {
-        "base": ("#DC2626", "#F87171"),
-        "mid": ("#B91C1C", "#EF4444"),
-        "dark": ("#901616", "#BA3535"),
-    },
-    "purple": {
-        "base": ("#7C3AED", "#A78BFA"),
-        "mid": ("#6D28D9", "#8B5CF6"),
-        "dark": ("#551FA9", "#6C48C0"),
-    },
-    "teal": {
-        "base": ("#0D9488", "#2DD4BF"),
-        "mid": ("#0F766E", "#14B8A6"),
-        "dark": ("#0C5C56", "#109081"),
-    },
-    "pink": {
-        "base": ("#DB2777", "#F472B6"),
-        "mid": ("#BE185D", "#EC4899"),
-        "dark": ("#941349", "#B83877"),
-    },
-    "gray": {
-        "base": ("#4B5563", "#9CA3AF"),
-        "mid": ("#374151", "#6B7280"),
-        "dark": ("#2B333F", "#535964"),
-    },
-}
-ACCENT_LABELS = [
-    ("Blue (default)", "blue"),
-    ("Orange", "orange"),
-    ("Green", "green"),
-    ("Red", "red"),
-    ("Purple", "purple"),
-    ("Teal", "teal"),
-    ("Pink", "pink"),
-    ("Gray", "gray"),
-]
-# Theme keys/fields driven by the accent preset, and which shade feeds each one.
-_ACCENT_THEME_FIELDS = (
-    ("CTkButton", "fg_color", "base"),
-    ("CTkButton", "hover_color", "mid"),
-    ("CTkCheckBox", "fg_color", "base"),
-    ("CTkCheckBox", "hover_color", "mid"),
-    ("CTkOptionMenu", "fg_color", "base"),
-    ("CTkOptionMenu", "button_color", "mid"),
-    ("CTkOptionMenu", "button_hover_color", "dark"),
-    ("CTkProgressBar", "progress_color", "base"),
-)
-# Widget classes whose colors come from the accent preset, keyed by theme.json name.
-_ACCENT_WIDGET_TYPES = {
-    "CTkButton": ctk.CTkButton,
-    "CTkCheckBox": ctk.CTkCheckBox,
-    "CTkOptionMenu": ctk.CTkOptionMenu,
-    "CTkProgressBar": ctk.CTkProgressBar,
-}
 
 
-def _window_icon(window: ctk.CTk) -> tk.PhotoImage | None:
-    """Sets the taskbar/title-bar icon; returns the PhotoImage (the caller must
-    keep a reference, or Tk drops it) or None if it can't be found, so the window
-    still opens. Static (not accent-driven): a window/taskbar icon that changed
-    color while open would be an odd surprise, unlike the in-page logo on the web
-    version.
-
-    On Windows, CTk schedules its own default-icon override shortly after startup
-    unless ``iconbitmap`` was already called (see CTk's _windows_set_titlebar_icon
-    in customtkinter's ctk_tk.py), which otherwise replaces our icon in the
-    taskbar/title bar with CustomTkinter's blue logo; calling it here first with
-    our own .ico avoids that."""
-    icon_image: tk.PhotoImage | None = None
-    try:
-        with as_file(files("intentional_py.gui") / "icon.png") as icon_path:
-            icon_image = tk.PhotoImage(file=str(icon_path))
-            window.iconphoto(True, icon_image)
-    except (FileNotFoundError, tk.TclError):
-        pass
-    if sys.platform.startswith("win"):
-        try:
-            with as_file(files("intentional_py.gui") / "icon.ico") as ico_path:
-                window.iconbitmap(default=str(ico_path))
-        except (FileNotFoundError, tk.TclError):
-            pass
-    return icon_image
-
-
-def _header_logo_image() -> tk.PhotoImage | None:
-    """A small copy of the window icon for the in-window heading, matching the
-    logo next to the "Intentional" title on the web version."""
-    try:
-        with as_file(files("intentional_py.gui") / "icon.png") as icon_path:
-            full = tk.PhotoImage(file=str(icon_path))
-    except (FileNotFoundError, tk.TclError):
-        return None
-    factor = max(1, full.width() // 32)
-    return full.subsample(factor, factor)
-
-
-def _apply_theme() -> None:
-    """The card-styled color theme (rounded, bordered frames); falls back to the
-    CustomTkinter default blue theme if the file can't be found."""
-    try:
-        with as_file(files("intentional_py.gui") / "theme.json") as theme_path:
-            ctk.set_default_color_theme(str(theme_path))
-    except FileNotFoundError:
-        pass
-
-
-def _apply_accent_theme(name: str) -> dict[str, dict[str, list]]:
-    """Writes the accent preset into ThemeManager.theme (new widgets pick it up
-    automatically) and returns a snapshot of the previous values, keyed the same
-    way, so already-built widgets using the old default can be found and updated."""
-    accent = ACCENT_PRESETS.get(name, ACCENT_PRESETS["blue"])
-    theme = ctk.ThemeManager.theme
-    previous: dict[str, dict[str, list]] = {}
-    for widget_key, field, shade in _ACCENT_THEME_FIELDS:
-        previous.setdefault(widget_key, {})[field] = list(theme[widget_key][field])
-        theme[widget_key][field] = list(accent[shade])
-    return previous
-
-
-def _card_fg_color() -> tuple:
-    """A card's own background: labels inside a CTkScrollableFrame need this given
-    explicitly rather than "transparent", which does not track an appearance mode
-    switch there (a CustomTkinter limitation)."""
-    return tuple(ctk.ThemeManager.theme["CTkFrame"]["fg_color"])
-
-
-class HelpWindow(ctk.CTkToplevel):
-    """Explains the modes; hidden rather than destroyed when closed, and reused."""
-
-    def __init__(self, master: ctk.CTk) -> None:
-        super().__init__(master)
-        self.title("Intentional help")
-        self.geometry("760x600")
-        self.protocol("WM_DELETE_WINDOW", self.withdraw)
-        self.sections = ctk.CTkTabview(self)
-        self.sections.pack(fill="both", expand=True, padx=10, pady=10)
-        for name, text in help_text.SECTIONS.items():
-            box = ctk.CTkTextbox(
-                self.sections.add(name), wrap="word", font=ctk.CTkFont(size=13)
-            )
-            box.pack(fill="both", expand=True)
-            box.insert("1.0", text)
-            box.configure(state="disabled")
-
-    def show(self, section: str) -> None:
-        self.deiconify()
-        select_tab(self.sections, section)
-        # on Windows a new CTkToplevel can open behind its parent
-        self.after(200, self.lift)
-        self.focus()
-
-
-class ConfirmationDialog(ctk.CTkToplevel):
-    """Shows details for a decision; created once and reused for later jobs."""
-
-    def __init__(self, master: ctk.CTk) -> None:
-        super().__init__(master)
-        self.withdraw()
-        self.title("Duplicate phrases")
-        self.geometry("620x440")
-        self.minsize(440, 300)
-        self.transient(master)
-        self.protocol("WM_DELETE_WINDOW", lambda: self._answer(False))
-        self.on_answer: Callable[[bool], None] | None = None
-        self.grid_columnconfigure(0, weight=1)
-        self.grid_rowconfigure(1, weight=1)
-        self.question = ctk.CTkLabel(
-            self, text="", anchor="w", font=ctk.CTkFont(weight="bold")
-        )
-        self.question.grid(row=0, column=0, sticky="ew", **PAD)
-        self.details = ctk.CTkTextbox(self, wrap="word")
-        self.details.grid(row=1, column=0, sticky="nsew", padx=10)
-        buttons = ctk.CTkFrame(self, fg_color="transparent")
-        buttons.grid(row=2, column=0, sticky="e", **PAD)
-        ctk.CTkButton(
-            buttons,
-            text="Stop",
-            width=90,
-            fg_color="gray",
-            command=lambda: self._answer(False),
-        ).grid(row=0, column=0, padx=(0, 8))
-        ctk.CTkButton(
-            buttons,
-            text="Continue",
-            width=100,
-            command=lambda: self._answer(True),
-        ).grid(row=0, column=1)
-        self.bind("<Escape>", lambda _event: self._answer(False))
-
-    def show(
-        self, question: str, details: list[str], on_answer: Callable[[bool], None]
-    ) -> None:
-        self.on_answer = on_answer
-        self.question.configure(text=f"{question}?")
-        self.details.configure(state="normal")
-        self.details.delete("1.0", "end")
-        self.details.insert("1.0", "\n".join(details))
-        self.details.configure(state="disabled")
-        self.update_idletasks()
-        x = (
-            self.master.winfo_rootx()
-            + (self.master.winfo_width() - self.winfo_width()) // 2
-        )
-        y = (
-            self.master.winfo_rooty()
-            + (self.master.winfo_height() - self.winfo_height()) // 2
-        )
-        self.geometry(f"+{max(x, 0)}+{max(y, 0)}")
-        self.deiconify()
-        self.after(100, self.lift)
-        self.grab_set()
-        self.focus()
-
-    def _answer(self, value: bool) -> None:
-        on_answer, self.on_answer = self.on_answer, None
-        if not on_answer:
-            return
-        self.grab_release()
-        self.withdraw()
-        on_answer(value)
-
-
-PROJECT_LAYOUT_FIELDS = (
-    ("training_phrases_dir", "Training phrases folder"),
-    ("intents_dir", "Intents output folder"),
-    ("nl_subfolder", "NL phrases subfolder"),
-    ("dd_config", "Directed dialog config file"),
-    ("nl_config", "Natural language config file"),
-)
-
-
-class App(ctk.CTk):
+class App(TaskTabsMixin, SettingsTabMixin, JobsMixin, ctk.CTk):
     def __init__(self, project: Path | None = None) -> None:
         super().__init__()
         self.title(f"Intentional {__version__}")
@@ -327,7 +66,7 @@ class App(ctk.CTk):
         self.confirmation_dialog = ConfirmationDialog(self)
         self.settings = settings.load()
         # kept as an attribute: Tk drops a PhotoImage once nothing references it
-        self._window_icon = _window_icon(self)
+        self._window_icon = theme.window_icon(self)
         self.project_layout_snapshot = user_settings.load_project_layout()
         self.nl_defaults_snapshot = user_settings.load_nl_defaults()
         self.language_settings_snapshot = user_settings.load_language_settings()
@@ -366,7 +105,7 @@ class App(ctk.CTk):
         focused on just the project folder."""
         frame = ctk.CTkFrame(self, fg_color="transparent")
         frame.grid(row=0, column=0, sticky="ew", padx=12, pady=(12, 0))
-        logo = _header_logo_image()
+        logo = theme.header_logo_image()
         if logo is not None:
             # kept as an attribute: Tk drops a PhotoImage once nothing references it
             self._header_logo = logo
@@ -420,7 +159,7 @@ class App(ctk.CTk):
             )
         self.help_menu.add_cascade(label="Appearance", menu=appearance_menu)
         accent_menu = tk.Menu(self.help_menu, tearoff=0)
-        for label, accent in ACCENT_LABELS:
+        for label, accent in theme.ACCENT_LABELS:
             accent_menu.add_radiobutton(
                 label=label,
                 variable=self.accent_var,
@@ -480,437 +219,6 @@ class App(ctk.CTk):
         tab = tabs.add(name)
         tab.grid_columnconfigure(1, weight=1)
         return tab
-
-    def _build_dd_tab(self, tab: ctk.CTkFrame) -> None:
-        self.dd_config = self._file_row(
-            tab, 0, "Config file", self.project_layout_snapshot.dd_config, CONFIG_TYPES
-        )
-        self.dd_export = self._file_row(
-            tab,
-            1,
-            "Agent export (optional)",
-            "Zip to also merge this build into, in the same step",
-            ZIP_TYPES,
-        )
-        options = ctk.CTkFrame(tab, fg_color="transparent")
-        options.grid(row=2, column=1, sticky="w")
-        ctk.CTkLabel(options, text="Package").grid(row=0, column=0, **PAD)
-        self.dd_package_choice = ctk.CTkOptionMenu(
-            options, values=list(PACKAGE_CHOICES), width=200
-        )
-        self.dd_package_choice.grid(row=0, column=1, **PAD)
-        self._hint(
-            tab,
-            3,
-            "Builds directed dialog intents from a config file using Training Phrases and "
-            "writes them to the intents folder. Runs the same checks as Validate first. "
-            "Training phrases are read from, and intents written to, the config file's folder.",
-        )
-        self._clean_checkbox(tab, 4)
-        self._run_button(
-            tab, 5, "Build Intents", self._run_dd, edit=(self.dd_config, "DD")
-        )
-
-    def _build_nl_tab(self, tab: ctk.CTkFrame) -> None:
-        self.nl_config = self._file_row(
-            tab, 0, "Config file", self.project_layout_snapshot.nl_config, CONFIG_TYPES
-        )
-        self.nl_vertical = self._entry_row(tab, 1, "Vertical prefix", "e.g. RTL")
-        self.nl_context = self._entry_row(
-            tab, 2, "Context", self.nl_defaults_snapshot.context
-        )
-        self.nl_export = self._file_row(
-            tab,
-            3,
-            "Agent export (optional)",
-            "Zip to also merge this build into, in the same step",
-            ZIP_TYPES,
-        )
-
-        options = ctk.CTkFrame(tab, fg_color="transparent")
-        options.grid(row=4, column=1, sticky="w")
-        self.nl_reuse = ctk.CTkCheckBox(options, text="Reuse existing config")
-        self.nl_reuse.grid(row=0, column=0, **PAD)
-        self.nl_lowercase = ctk.CTkCheckBox(options, text="Lowercase actions")
-        self.nl_lowercase.grid(row=0, column=1, **PAD)
-        ctk.CTkCheckBox(
-            options, text="Clear the intents folder first", variable=self.clean_var
-        ).grid(row=0, column=2, **PAD)
-        style_row = ctk.CTkFrame(tab, fg_color="transparent")
-        style_row.grid(row=5, column=1, sticky="w")
-        ctk.CTkLabel(style_row, text="Package").grid(row=0, column=0, **PAD)
-        self.nl_package_choice = ctk.CTkOptionMenu(
-            style_row, values=list(PACKAGE_CHOICES), width=200
-        )
-        self.nl_package_choice.grid(row=0, column=1, **PAD)
-        self._hint(
-            tab,
-            6,
-            "Builds natural language intents from your Training Phrases NL folder and "
-            "writes them to the intents folder. Runs the same checks as Validate first.",
-        )
-        self._run_button(
-            tab, 7, "Build Intents", self._run_nl, edit=(self.nl_config, "NL")
-        )
-
-    def _build_extract_tab(self, tab: ctk.CTkFrame) -> None:
-        self.xl_file = self._file_row(tab, 0, "Excel file", "", EXCEL_TYPES)
-
-        options = ctk.CTkFrame(tab, fg_color="transparent")
-        options.grid(row=1, column=1, sticky="w")
-        ctk.CTkLabel(options, text="Mode").grid(row=0, column=0, **PAD)
-        self.xl_mode = ctk.CTkOptionMenu(options, values=["NL", "DD"], width=90)
-        self.xl_mode.grid(row=0, column=1, **PAD)
-        ctk.CTkLabel(options, text="Language").grid(row=0, column=2, **PAD)
-        self.xl_language = ctk.CTkOptionMenu(
-            options, values=list(self.language_settings_snapshot.languages), width=90
-        )
-        self.xl_language.grid(row=0, column=3, **PAD)
-
-        self._hint(
-            tab,
-            2,
-            "Pulls phrases out of an Excel workbook into text files Build NL/DD can read, "
-            "replacing what's already there (the old phrases are backed up first). "
-            "More languages than these can be added on the Settings tab.",
-        )
-        self._run_button(tab, 3, "Extract phrases", self._run_extract)
-
-    def _build_validate_tab(self, tab: ctk.CTkFrame) -> None:
-        self.val_config = self._file_row(
-            tab,
-            0,
-            "Config file",
-            "Leave blank to check the standard config files",
-            CONFIG_TYPES,
-        )
-        self._hint(
-            tab,
-            1,
-            "Checks the supplied config file and folder structure for possible issues, "
-            "without writing anything. Also done automatically as part of both build tasks.",
-        )
-        self._run_button(tab, 2, "Validate", self._run_validate)
-
-    def _build_compare_tab(self, tab: ctk.CTkFrame) -> None:
-        ctk.CTkLabel(tab, text="Agent export").grid(row=0, column=0, sticky="w", **PAD)
-        self.export_entry = ctk.CTkEntry(
-            tab,
-            placeholder_text="Export zip, unzipped export folder, or intents folder",
-        )
-        self.export_entry.grid(row=0, column=1, sticky="ew", **PAD)
-        browse = ctk.CTkFrame(tab, fg_color="transparent")
-        browse.grid(row=0, column=2, **PAD)
-        ctk.CTkButton(
-            browse,
-            text="Zip…",
-            width=60,
-            command=lambda: self._browse_file(
-                self.export_entry, "Agent export", ZIP_TYPES
-            ),
-        ).grid(row=0, column=0, padx=(0, 4))
-        ctk.CTkButton(
-            browse, text="Folder…", width=60, command=self._browse_export_folder
-        ).grid(row=0, column=1)
-
-        options = ctk.CTkFrame(tab, fg_color="transparent")
-        options.grid(row=1, column=1, sticky="w")
-        ctk.CTkLabel(options, text="Mode").grid(row=0, column=0, **PAD)
-        self.compare_mode = ctk.CTkOptionMenu(options, values=["DD", "NL"], width=90)
-        self.compare_mode.grid(row=0, column=1, **PAD)
-        self.compare_config = self._file_row(
-            tab,
-            2,
-            "Config file",
-            f"Blank uses {self.project_layout_snapshot.dd_config} (DD) or "
-            f"{self.project_layout_snapshot.nl_config} (NL)",
-            CONFIG_TYPES,
-        )
-        self._hint(
-            tab,
-            3,
-            "Shows what a build would add or change in a Dialogflow agent export, without "
-            "writing or downloading anything. Needs access to a current export of the agent. "
-            "See the Merge and Package tabs to take the intents already built and merge them "
-            "into a copy of this same export, instead of adding and removing intents by hand.",
-        )
-        self._run_button(tab, 4, "Compare", self._run_compare)
-
-    def _build_merge_tab(self, tab: ctk.CTkFrame) -> None:
-        self.merge_export = self._file_row(tab, 0, "Agent export", "", ZIP_TYPES)
-        self._hint(
-            tab,
-            1,
-            "Takes the intents already built and produces a complete copy of an agent "
-            "export, for Dialogflow's Restore action. Build Intents first if the folder "
-            "needs updating. The export itself is never modified.",
-        )
-        self._run_button(tab, 2, "Merge", self._run_merge)
-
-    def _build_package_tab(self, tab: ctk.CTkFrame) -> None:
-        self.package_export = self._file_row(tab, 0, "Agent export", "", ZIP_TYPES)
-        self._hint(
-            tab,
-            1,
-            "Takes the intents already built and produces a partial copy of just the "
-            "new/changed intents, for Dialogflow's Import action. Build Intents first if "
-            "the folder needs updating. The export itself is never modified.",
-        )
-        self._run_button(tab, 2, "Package", self._run_package)
-
-    def _build_design_tab(self, tab: ctk.CTkFrame) -> None:
-        self.design_file = self._file_row(tab, 0, "Design document", "", EXCEL_TYPES)
-        self.design_sheet = self._entry_row(
-            tab, 1, "Sheet", "Blank uses the first sheet with an Intent header row"
-        )
-        self.design_config = self._file_row(
-            tab,
-            2,
-            "Config to write",
-            self.project_layout_snapshot.dd_config,
-            CONFIG_TYPES,
-        )
-        self._hint(
-            tab,
-            3,
-            "Creates a config file from an Excel design document, so you don't copy rows "
-            "by hand. Review it, then run Build Intents (DD) directly. Machine Learning: "
-            "TRUE (or blank) keeps it on; FALSE turns it off. An existing config is backed "
-            "up before it is replaced.",
-        )
-        self._run_button(
-            tab, 4, "Create Config", self._run_design, edit=(self.design_config, "DD")
-        )
-
-    def _build_settings_tab(self, tab: ctk.CTkFrame) -> None:
-        """Project-wide settings, not specific to any one task (see NamingRules and
-        ProjectLayout in models.py). Saved to the user's profile (user_settings.py),
-        so a change here applies to every project, on the CLI and the GUI, until
-        changed again.
-        """
-        tab.grid_rowconfigure(0, weight=1)
-        # an explicit fg_color, not "transparent": CTkScrollableFrame children don't
-        # otherwise pick up an appearance mode switch after the Settings tab is built
-        card = _card_fg_color()
-        frame = ctk.CTkScrollableFrame(tab, fg_color=card)
-        frame.grid(row=0, column=0, columnspan=3, sticky="nsew")
-        frame.grid_columnconfigure(1, weight=1)
-
-        row = 0
-        ctk.CTkLabel(
-            frame, text="Naming rules", font=ctk.CTkFont(weight="bold"), fg_color=card
-        ).grid(row=row, column=0, columnspan=2, sticky="w", padx=10, pady=(10, 0))
-        row += 1
-        self.settings_intent_chars = self._entry_row(
-            frame, row, "Forbidden in an intent name (error)", "", fg_color=card
-        )
-        row += 1
-        self.settings_context_chars = self._entry_row(
-            frame, row, "Discouraged in a context (warning)", "", fg_color=card
-        )
-        row += 1
-        ctk.CTkButton(
-            frame,
-            text="Reset to defaults",
-            width=140,
-            fg_color="gray",
-            command=self._reset_naming_rules,
-        ).grid(row=row, column=1, sticky="w", padx=10, pady=(0, 10))
-        row += 1
-
-        ctk.CTkLabel(
-            frame, text="Project layout", font=ctk.CTkFont(weight="bold"), fg_color=card
-        ).grid(row=row, column=0, columnspan=2, sticky="w", padx=10, pady=(10, 0))
-        row += 1
-        self.settings_layout_entries: dict[str, ctk.CTkEntry] = {}
-        for field, label in PROJECT_LAYOUT_FIELDS:
-            self.settings_layout_entries[field] = self._entry_row(
-                frame, row, label, "", fg_color=card
-            )
-            row += 1
-        ctk.CTkButton(
-            frame,
-            text="Reset to defaults",
-            width=140,
-            fg_color="gray",
-            command=self._reset_project_layout,
-        ).grid(row=row, column=1, sticky="w", padx=10, pady=(0, 10))
-        row += 1
-
-        ctk.CTkLabel(
-            frame, text="NL defaults", font=ctk.CTkFont(weight="bold"), fg_color=card
-        ).grid(row=row, column=0, columnspan=2, sticky="w", padx=10, pady=(10, 0))
-        row += 1
-        self.settings_nl_context = self._entry_row(
-            frame, row, "Context prefilled for Build NL", "", fg_color=card
-        )
-        row += 1
-        ctk.CTkButton(
-            frame,
-            text="Reset to defaults",
-            width=140,
-            fg_color="gray",
-            command=self._reset_nl_defaults,
-        ).grid(row=row, column=1, sticky="w", padx=10, pady=(0, 10))
-        row += 1
-
-        ctk.CTkLabel(
-            frame,
-            text="Supported languages",
-            font=ctk.CTkFont(weight="bold"),
-            fg_color=card,
-        ).grid(row=row, column=0, columnspan=2, sticky="w", padx=10, pady=(10, 0))
-        row += 1
-        self._hint(
-            frame,
-            row,
-            "One 'code=Name' per line, e.g. 'de=German'. Not a Dialogflow requirement - "
-            "just which languages this tool validates and builds. English ('en') is "
-            "the default, Spanish ('es') the next most common - see Dialogflow's "
-            "language reference (cloud.google.com/dialogflow/es/docs/reference/language) "
-            "for every language and code it supports.",
-            fg_color=card,
-        )
-        row += 1
-        self.settings_languages_box = ctk.CTkTextbox(frame, height=140)
-        self.settings_languages_box.grid(
-            row=row, column=1, columnspan=2, sticky="ew", padx=10, pady=(0, 6)
-        )
-        row += 1
-        self.settings_default_language = self._entry_row(
-            frame, row, "Default language code", "", fg_color=card
-        )
-        row += 1
-        ctk.CTkButton(
-            frame,
-            text="Reset to defaults",
-            width=140,
-            fg_color="gray",
-            command=self._reset_language_settings,
-        ).grid(row=row, column=1, sticky="w", padx=10, pady=(0, 10))
-        row += 1
-
-        self._hint(
-            frame,
-            row,
-            "Applies to every project, on the CLI and the GUI, until changed again.",
-            fg_color=card,
-        )
-        row += 1
-        ctk.CTkButton(
-            frame, text="Save settings", command=self._save_project_settings
-        ).grid(row=row, column=1, sticky="w", padx=10, pady=(6, 10))
-
-        self._load_settings_tab()
-
-    def _load_settings_tab(self) -> None:
-        rules = user_settings.load_naming_rules()
-        self.settings_intent_chars.delete(0, "end")
-        self.settings_intent_chars.insert(0, rules.intent_forbidden_chars)
-        self.settings_context_chars.delete(0, "end")
-        self.settings_context_chars.insert(0, rules.context_discouraged_chars)
-        self._fill_project_layout_entries(user_settings.load_project_layout())
-        self._fill_nl_defaults_entry(user_settings.load_nl_defaults())
-        self._fill_language_settings(user_settings.load_language_settings())
-
-    def _fill_project_layout_entries(self, layout: ProjectLayout) -> None:
-        for field, _label in PROJECT_LAYOUT_FIELDS:
-            entry = self.settings_layout_entries[field]
-            entry.delete(0, "end")
-            entry.insert(0, getattr(layout, field))
-
-    def _fill_nl_defaults_entry(self, nl_defaults: NlDefaults) -> None:
-        self.settings_nl_context.delete(0, "end")
-        self.settings_nl_context.insert(0, nl_defaults.context)
-
-    def _fill_language_settings(self, language_settings: LanguageSettings) -> None:
-        lines = "\n".join(
-            f"{code}={name}"
-            for code, name in sorted(language_settings.languages.items())
-        )
-        self.settings_languages_box.delete("1.0", "end")
-        self.settings_languages_box.insert("1.0", lines)
-        self.settings_default_language.delete(0, "end")
-        self.settings_default_language.insert(0, language_settings.default_language)
-
-    def _reset_naming_rules(self) -> None:
-        defaults = NamingRules()
-        self.settings_intent_chars.delete(0, "end")
-        self.settings_intent_chars.insert(0, defaults.intent_forbidden_chars)
-        self.settings_context_chars.delete(0, "end")
-        self.settings_context_chars.insert(0, defaults.context_discouraged_chars)
-
-    def _reset_project_layout(self) -> None:
-        self._fill_project_layout_entries(ProjectLayout())
-
-    def _reset_nl_defaults(self) -> None:
-        self._fill_nl_defaults_entry(NlDefaults())
-
-    def _reset_language_settings(self) -> None:
-        self._fill_language_settings(LanguageSettings())
-
-    def _parse_language_settings(self) -> LanguageSettings:
-        languages: dict[str, str] = {}
-        text = self.settings_languages_box.get("1.0", "end").strip()
-        for line_number, line in enumerate(text.splitlines(), start=1):
-            line = line.strip()
-            if not line:
-                continue
-            code, has_name, name = line.partition("=")
-            code, name = code.strip().lower(), name.strip()
-            if not code or not has_name or not name:
-                raise exceptions.ConfigurationError(
-                    f"Line {line_number}: expected 'code=Name', found '{line}'."
-                )
-            languages[code] = name
-        if not languages:
-            raise exceptions.ConfigurationError("At least one language is required.")
-        default_language = self.settings_default_language.get().strip().lower()
-        if default_language not in languages:
-            raise exceptions.ConfigurationError(
-                f"Default language '{default_language}' is not in the list above."
-            )
-        return LanguageSettings(languages=languages, default_language=default_language)
-
-    def _save_project_settings(self) -> None:
-        rules = NamingRules(
-            intent_forbidden_chars=self.settings_intent_chars.get(),
-            context_discouraged_chars=self.settings_context_chars.get(),
-        )
-        layout = ProjectLayout(
-            **{
-                field: self.settings_layout_entries[field].get()
-                for field, _label in PROJECT_LAYOUT_FIELDS
-            }
-        )
-        nl_defaults = NlDefaults(context=self.settings_nl_context.get())
-        try:
-            language_settings = self._parse_language_settings()
-        except exceptions.IntentionalException as error:
-            messagebox.showerror("Intentional", str(error), parent=self)
-            return
-        user_settings.save_naming_rules(rules)
-        user_settings.save_project_layout(layout)
-        user_settings.save_nl_defaults(nl_defaults)
-        user_settings.save_language_settings(language_settings)
-        self.project_layout_snapshot = layout
-        self.nl_defaults_snapshot = nl_defaults
-        self.language_settings_snapshot = language_settings
-        self._refresh_layout_placeholders()
-        self.xl_language.configure(values=list(language_settings.languages))
-        messagebox.showinfo("Intentional", "Settings saved.", parent=self)
-
-    def _refresh_layout_placeholders(self) -> None:
-        # the config/context fields only show these as placeholders (a blank field falls
-        # back to the saved value when a job runs), so update them here to match once saved
-        layout = self.project_layout_snapshot
-        self.dd_config.configure(placeholder_text=layout.dd_config)
-        self.nl_config.configure(placeholder_text=layout.nl_config)
-        self.design_config.configure(placeholder_text=layout.dd_config)
-        self.compare_config.configure(
-            placeholder_text=f"Blank uses {layout.dd_config} (DD) or {layout.nl_config} (NL)"
-        )
-        self.nl_context.configure(placeholder_text=self.nl_defaults_snapshot.context)
 
     def _build_results(self) -> None:
         frame = ctk.CTkFrame(self)
@@ -1032,7 +340,7 @@ class App(ctk.CTk):
         self._style_tables()
 
     def _set_accent(self, name: str) -> None:
-        previous = _apply_accent_theme(name)
+        previous = theme.apply_accent_theme(name)
         for window in (self, self.help_window, self.editor, self.confirmation_dialog):
             if window is not None:
                 self._restyle_accent_widgets(window, previous)
@@ -1048,7 +356,7 @@ class App(ctk.CTk):
         leaving any widget given an explicit custom color (e.g. the "gray"/"transparent"
         Cancel buttons) untouched."""
         for child in root.winfo_children():
-            for widget_key, widget_cls in _ACCENT_WIDGET_TYPES.items():
+            for widget_key, widget_cls in theme.ACCENT_WIDGET_TYPES.items():
                 if not isinstance(child, widget_cls):
                     continue
                 for field, old_value in previous[widget_key].items():
@@ -1296,157 +604,6 @@ class App(ctk.CTk):
 
     # ----- jobs -----
 
-    def _run_dd(self) -> None:
-        project, config, clean = (
-            self.project_entry.get(),
-            self.dd_config.get(),
-            self.clean_var.get(),
-        )
-        style = PACKAGE_CHOICES[self.dd_package_choice.get()]
-        export_text = self.dd_export.get() if style else ""
-        rules = user_settings.load_naming_rules()
-        layout = user_settings.load_project_layout()
-        languages = user_settings.load_language_settings()
-        self._start(
-            "Build DD intents",
-            lambda r: actions.build_dd(
-                project,
-                config,
-                r,
-                clean,
-                rules,
-                layout,
-                languages,
-                export_text,
-                style or "restore",
-            ),
-        )
-
-    def _run_nl(self) -> None:
-        values = (
-            self.project_entry.get(),
-            self.nl_config.get(),
-            self.nl_vertical.get(),
-            self.nl_context.get(),
-            bool(self.nl_lowercase.get()),
-            bool(self.nl_reuse.get()),
-        )
-        clean = self.clean_var.get()
-        style = PACKAGE_CHOICES[self.nl_package_choice.get()]
-        export_text = self.nl_export.get() if style else ""
-        rules = user_settings.load_naming_rules()
-        layout = user_settings.load_project_layout()
-        nl_defaults = user_settings.load_nl_defaults()
-        languages = user_settings.load_language_settings()
-        self._start(
-            "Build NL intents",
-            lambda r: actions.build_nl(
-                *values,
-                r,
-                clean,
-                rules,
-                layout,
-                nl_defaults,
-                languages,
-                export_text,
-                style or "restore",
-            ),
-        )
-
-    def _run_extract(self) -> None:
-        values = (
-            self.project_entry.get(),
-            self.xl_file.get(),
-            self.xl_mode.get(),
-            self.xl_language.get(),
-        )
-        layout = user_settings.load_project_layout()
-        languages = user_settings.load_language_settings()
-        self._start(
-            "Extract phrases", lambda r: actions.extract(*values, r, layout, languages)
-        )
-
-    def _run_validate(self) -> None:
-        project, config = self.project_entry.get(), self.val_config.get()
-        rules = user_settings.load_naming_rules()
-        layout = user_settings.load_project_layout()
-        languages = user_settings.load_language_settings()
-        self._start(
-            "Validate",
-            lambda r: actions.validate(project, config, r, rules, layout, languages),
-        )
-
-    def _run_compare(self) -> None:
-        values = (
-            self.project_entry.get(),
-            self.compare_mode.get(),
-            self.compare_config.get(),
-            self.export_entry.get(),
-        )
-        rules = user_settings.load_naming_rules()
-        layout = user_settings.load_project_layout()
-        languages = user_settings.load_language_settings()
-        self._start(
-            "Compare", lambda r: actions.compare(*values, r, rules, layout, languages)
-        )
-
-    def _run_merge(self) -> None:
-        values = (self.project_entry.get(), self.merge_export.get(), "restore")
-        layout = user_settings.load_project_layout()
-        self._start(
-            "Merge export",
-            lambda r: actions.package(*values, r, layout),
-        )
-
-    def _run_package(self) -> None:
-        values = (self.project_entry.get(), self.package_export.get(), "import")
-        layout = user_settings.load_project_layout()
-        self._start(
-            "Package export",
-            lambda r: actions.package(*values, r, layout),
-        )
-
-    def _run_design(self) -> None:
-        values = (
-            self.project_entry.get(),
-            self.design_file.get(),
-            self.design_sheet.get(),
-            self.design_config.get(),
-        )
-        rules = user_settings.load_naming_rules()
-        layout = user_settings.load_project_layout()
-        self._start(
-            "Create config from design document",
-            lambda r: actions.design(*values, r, rules, layout),
-        )
-
-    def _start(self, title: str, job: Callable[[GuiReporter], actions.Result]) -> None:
-        if self.running:
-            return
-        self._save_settings()
-        self._set_running(True)
-        self.job_title = title
-        self.job_issues = []
-        self.job_tables = []
-        self.output_dir = None
-        self.report_result = None
-        self.report_button.grid_remove()
-        self.open_button.grid_remove()
-        self._show_tiles([])
-        self._show_issues([])
-        self._show_details([])
-        self._select_result_tab("Log")
-        self._log("info", f"── {title} ──")
-        self.headline.configure(text=f"{title}…", text_color=("gray10", "gray90"))
-        self.progress.set(0)
-        self.progress_label.configure(text="")
-        self.runner.start(job)
-
-    def _set_running(self, running: bool) -> None:
-        self.running = running
-        for button in self.run_buttons:
-            button.configure(state="disabled" if running else "normal")
-
     def _on_close(self) -> None:
         # the worker thread is a daemon, so closing stops it mid-write
         if self.running and not messagebox.askyesno(
@@ -1686,16 +843,16 @@ class App(ctk.CTk):
 
 
 def main(project: Path | None = None) -> None:
-    _apply_theme()
-    _apply_accent_theme(settings.load().get("accent_color", "blue"))
+    theme.apply_theme()
+    theme.apply_accent_theme(settings.load().get("accent_color", "blue"))
     ctk.set_appearance_mode(settings.load().get("appearance_mode", "system"))
     App(project).mainloop()
 
 
 def launch() -> None:
     """Entry point for the ``intentional`` command and ``intentional.exe``."""
-    _apply_theme()
-    _apply_accent_theme(settings.load().get("accent_color", "blue"))
+    theme.apply_theme()
+    theme.apply_accent_theme(settings.load().get("accent_color", "blue"))
     ctk.set_appearance_mode(settings.load().get("appearance_mode", "system"))
     app = App()
     if len(sys.argv) > 1:

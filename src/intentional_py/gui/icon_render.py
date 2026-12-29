@@ -5,8 +5,8 @@ sweep regardless of accent; only the cube and checkmark badge follow it.
 Shared by ``assets/generate_icon.py`` (the static .ico/.png/favicon family,
 baked at the default "blue" accent) and the GUI's window icon, which calls
 :func:`render_png` again whenever the user picks a different accent so the
-taskbar/title-bar icon matches (see ``gui/app.py``'s
-``_window_icon``/``_set_accent``). No imaging library dependency: shapes are
+taskbar/title-bar icon matches (see ``gui/theme.py``'s ``window_icon`` and
+``gui/app.py``'s ``_set_accent``). No imaging library dependency: shapes are
 antialiased by supersampling a handful of points per pixel.
 
 All shape coordinates are in a fixed 64x64 design space, scaled to the
